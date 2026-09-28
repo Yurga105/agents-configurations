@@ -14,7 +14,13 @@
 Протокол сессии пишется SessionLog в logs/ с полной трассировкой
 сообщений агентов (воспроизводимость).
 
-Запуск: python -m orchestrator.cli [--task ...] [--mode AUTO|STEP].
+Этап 5: при старте проверяется рабочее окружение Flutter (workspace/,
+flutter --version; версии фиксируются в протоколе) и включаются
+механические гейты: flutter analyze для Кодера, flutter test для
+вердикта VERIFIED Тестера (отключаются флагом --no-mechanical).
+
+Запуск: python -m orchestrator.cli [--task ...] [--mode AUTO|STEP]
+        [--no-mechanical].
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from .pipeline import KIND_HANDOFF, KIND_TERMINAL, Pipeline, StepOutcome
 from .session_log import SessionLog
 from .state_manager import StateManager
 from .zai_client import ZaiClient, ZaiClientError
+from .workspace import Workspace
 
 logger = logging.getLogger("orchestrator.cli")
 
@@ -238,6 +245,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_SESSION_STEPS,
         help="предохранитель: максимум шагов конвейера за сессию",
     )
+    parser.add_argument(
+        "--no-mechanical",
+        action="store_true",
+        help="отключить механические гейты Этапа 5 "
+        "(flutter analyze/test) на этот запуск",
+    )
     return parser
 
 
@@ -273,7 +286,21 @@ def main(argv: list[str] | None = None) -> int:
     session_log = SessionLog(
         config.log_dir, task=task, model=config.zai_model, mode=mode
     )
-    pipeline = Pipeline(ZaiClient(config), state_manager, session_log=session_log)
+
+    # Этап 5: рабочее окружение Flutter и механические гейты.
+    workspace = None
+    if not args.no_mechanical:
+        workspace = Workspace(config.workspace_path)
+        workspace.ensure()
+        flutter_env = workspace.check_flutter_env()
+        session_log.log_event("flutter_env", flutter_env.describe())
+        print(f"Flutter SDK: {flutter_env.describe()}")
+    pipeline = Pipeline(
+        ZaiClient(config),
+        state_manager,
+        session_log=session_log,
+        workspace=workspace,
+    )
     ui = ConsoleUI()
 
     print(f"Фабрика AaaT | модель: {config.zai_model} | режим: {mode}")

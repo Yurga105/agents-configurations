@@ -1,11 +1,12 @@
-"""Конвейер субагентов (Этапы 3-4, ROADMAP.md).
+"""Конвейер субагентов (Этапы 3-5, ROADMAP.md).
 
 Исполняемая цепочка Фасилитатор -> Планировщик -> Кодер -> Тестер ->
 Фасилитатор. Один ход (turn) конвейера:
 
     состояние -> persona агента -> промпт (система + задача + история)
     -> запрос к API -> строгий парсер маркера -> гейт-проверка
-    -> обновление project_state.json.
+    -> механический гейт (Этап 5: flutter analyze/test) -> обновление
+    project_state.json.
 
 Правила устойчивости (ROADMAP, риски):
 - модель не выдала валидный маркер: повторный запрос с напоминанием
@@ -13,6 +14,13 @@
 - гейт не пройден: error_loop_count += 1, задача возвращается тому же
   агенту; при error_loop_count >= 3 — жёсткий стоп со статусом BLOCKED;
 - успешный ход сбрасывает error_loop_count в 0.
+
+Механические гейты (Этап 5, при подключённом workspace):
+- ответ Кодера проверяется flutter analyze: провал возвращает задачу
+  Кодеру с логом ошибок (как факт в следующем промпте);
+- вердикт VERIFIED Тестера подтверждается flutter test: красный тест
+  не даёт VERIFIED пройти — задача возвращается Тестеру;
+- механический провал наращивает error_loop_count по общим правилам.
 
 Два уровня запуска (Этап 4):
 - step() — один шаг с исходом StepOutcome: внешний цикл (CLI, режимы
@@ -41,6 +49,7 @@ from .models import AgentName, AgentStatus, HistoryEvent
 from .persona_loader import Persona, load_persona
 from .session_log import SessionLog
 from .state_manager import StateManager
+from .workspace import MechanicalGates, Workspace, build_gate_feedback
 
 logger = logging.getLogger("orchestrator.pipeline")
 
@@ -57,6 +66,7 @@ FORMAT_REMINDER = (
 #: Исходы шага конвейера (StepOutcome.kind) для внешнего цикла.
 KIND_HANDOFF = "handoff"
 KIND_GATE_RETURNED = "gate_returned"
+KIND_MECH_RETURNED = "mech_returned"
 KIND_MARKER_FAILED = "marker_failed"
 KIND_BLOCKED = "blocked"
 KIND_TERMINAL = "terminal"
@@ -102,7 +112,7 @@ class StepOutcome:
 
     @property
     def is_terminal_stop(self) -> bool:
-        """Шрос останавливает внешний цикл (BLOCKED или терминал)."""
+        """Шаг останавливает внешний цикл (BLOCKED или терминал)."""
         return self.kind in (KIND_MARKER_FAILED, KIND_BLOCKED, KIND_TERMINAL)
 
 
@@ -118,6 +128,7 @@ class Pipeline:
         format_retries: int = DEFAULT_FORMAT_RETRIES,
         max_turns: int = 12,
         session_log: SessionLog | None = None,
+        workspace: Workspace | None = None,
     ) -> None:
         self._client = client
         self._states = state_manager
@@ -126,6 +137,9 @@ class Pipeline:
         self._format_retries = format_retries
         self._max_turns = max_turns
         self._session_log = session_log
+        self._mech = MechanicalGates(workspace) if workspace is not None else None
+        #: Одноразовый факт механического гейта для следующего промпта.
+        self._feedback = ""
 
     async def run_turn(self, task: str) -> TurnResult:
         """Один ход: опрос активного агента, парсинг маркера, гейт."""
@@ -138,6 +152,10 @@ class Pipeline:
         user_message = self._ctx.build_user_message(
             task, self._ctx.compress_history(state.history)
         )
+        if self._feedback:
+            # Факт механического гейта предыдущего хода (Этап 5).
+            user_message = f"{user_message}\n\n{self._feedback}"
+            self._feedback = ""
 
         marker: Marker | None = None
         response = ""
@@ -233,6 +251,45 @@ class Pipeline:
             )
 
         marker = turn.marker
+        if self._mech is not None:
+            # Механический гейт (Этап 5): flutter analyze для Кодера,
+            # flutter test для вердикта VERIFIED Тестера. Результат —
+            # факт для следующего промпта; провал возвращает задачу агенту.
+            mech = self._mech.check(turn.from_agent, marker.status)
+            if mech is not None:
+                if self._session_log is not None:
+                    self._session_log.log_event(
+                        "mechanical_gate",
+                        f"`{mech.command}` -> "
+                        + ("OK" if mech.ok else f"код {mech.returncode}"),
+                    )
+                if not mech.ok:
+                    loops = self._states.increment_error_loop()
+                    self._record(
+                        turn.from_agent,
+                        "mechanical_gate_failed",
+                        f"{mech.command}: код {mech.returncode}; "
+                        "ответ возвращён агенту с логом ошибок",
+                    )
+                    self._feedback = build_gate_feedback(mech)
+                    if self._gates.should_block(loops):
+                        reason = (
+                            f"BLOCKED: error_loop_count={loops} "
+                            "(предел циклов, механический гейт)"
+                        )
+                        self._record(turn.from_agent, "pipeline_blocked", reason)
+                        return StepOutcome(
+                            kind=KIND_BLOCKED,
+                            turn=turn,
+                            final_status=AgentStatus.BLOCKED,
+                            stopped_reason=reason,
+                            error_loops=loops,
+                        )
+                    return StepOutcome(
+                        kind=KIND_MECH_RETURNED, turn=turn, error_loops=loops
+                    )
+                self._feedback = build_gate_feedback(mech)
+
         self._states.reset_error_loop()
         self._record(
             turn.from_agent,

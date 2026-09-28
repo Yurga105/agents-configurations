@@ -29,6 +29,11 @@
       "timestamp": "2026-09-28T12:41:06",
       "event": "roadmap_stage_4_complete",
       "details": "Канал связи с Product Owner: cli.py (AUTO/STEP), session_log.py, pipeline.step(); 104/104 тестов; живой смоук DONE"
+    },
+    {
+      "timestamp": "2026-09-28T12:58:27",
+      "event": "roadmap_stage_5_complete",
+      "details": "[system] Этап 5 закрыт: workspace.py (окружение Flutter, механические гейты flutter analyze/test в конвейере); 132/132 теста; живой смоук деградации без SDK (код 127, возврат с логом)"
     }
   ]
 }

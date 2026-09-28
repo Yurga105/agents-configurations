@@ -17,6 +17,8 @@
     session_log.py        - markdown-протоколы сессий в logs/     (Этап 4)
     cli.py                - канал связи Фасилитатор <-> Product   (Этап 4)
                            Owner: режимы AUTO/STEP, WAITING_USER
+    workspace.py          - окружение Flutter и механические      (Этап 5)
+                           гейты flutter analyze / flutter test
 """
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
