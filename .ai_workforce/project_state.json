@@ -9,6 +9,11 @@
       "timestamp": "2026-09-28T11:45:00",
       "event": "roadmap_stage_1_complete",
       "details": "Смоук-тест VERIFIED: API Z.ai (glm-5.3) отвечает через orchestrator/zai_client.py. DoD Этапа 1 выполнен. Следующий этап ROADMAP: 2 (Ядро оркестратора)."
+    },
+    {
+      "timestamp": "2026-09-28T11:59:55",
+      "event": "roadmap_stage_2_complete",
+      "details": "Ядро оркестратора готово: models.py (ProjectState, реестры Stage/AgentName/AgentStatus), markers.py (строгий парсер [TRANSFER_TO][STATUS]), state_manager.py (атомарная запись, history, error_loop_count, recovery). 39/39 unit-тестов pytest зелёные. DoD Этапа 2 выполнен. Следующий этап ROADMAP: 3 (Конвейер субагентов)."
     }
   ]
 }
