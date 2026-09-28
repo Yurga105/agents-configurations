@@ -61,6 +61,26 @@ class TestBuildUserMessage:
         assert len(message) <= 300
         assert "усечён" in message
 
+    def test_brief_becomes_leading_section(self):
+        manager = ContextManager()
+        history = manager.compress_history([event(1)])
+        message = manager.build_user_message(
+            "Сделать счётчик", history, brief="# Бриф\nАудитория: врачи"
+        )
+        assert "ПРОДУКТОВЫЙ БРИФ" in message
+        assert "Аудитория: врачи" in message
+        assert message.index("ПРОДУКТОВЫЙ БРИФ") < message.index("АКТУАЛЬНАЯ ЗАДАЧА")
+
+    def test_no_brief_no_section(self):
+        message = ContextManager().build_user_message("задача", "история")
+        assert "ПРОДУКТОВЫЙ БРИФ" not in message
+
+    def test_overlong_brief_truncated_by_budget(self):
+        manager = ContextManager(budget_chars=200)
+        message = manager.build_user_message("задача", "история", brief="б" * 5000)
+        assert len(message) <= 200
+        assert "усечён" in message
+
 
 class TestTruncate:
     def test_short_text_untouched(self):

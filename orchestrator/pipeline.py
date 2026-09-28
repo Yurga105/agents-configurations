@@ -42,11 +42,17 @@ dry-run с заглушкой без обращения к реальному AP
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from .agent_registry import TERMINAL_STATUSES, build_format_directive, get_spec
+from .agent_registry import (
+    TERMINAL_STATUSES,
+    AgentSpec,
+    build_format_directive,
+    get_spec,
+)
 from .context_manager import ContextManager
 from .gatekeeper import Gatekeeper, GateResult
 from .markers import Marker, MarkerError, parse_marker
@@ -85,6 +91,7 @@ class TurnResult:
     from_agent: AgentName
     response: str
     attempts: int
+    reasoning_content: str = ""
     marker: Marker | None = None
     gate: GateResult | None = None
     messages: list[dict] = field(default_factory=list)
@@ -122,6 +129,30 @@ class StepOutcome:
         return self.kind in (KIND_MARKER_FAILED, KIND_BLOCKED, KIND_TERMINAL)
 
 
+class ProgressReporter:
+    """Живой прогресс конвейера в терминале (no-op по умолчанию, О-3).
+
+    ConsoleProgress в cli.py печатает заголовок хода, таймер ожидания
+    первого токена и поток рассуждений/ответа модели (chat_stream).
+    Методы вызываются синхронно из run_turn; имплементации обязаны
+    поглощать собственные ошибки, чтобы не ломать ход конвейера.
+    """
+
+    def turn_start(
+        self, agent: str, spec: AgentSpec, attempt: int, max_attempts: int
+    ) -> None:
+        """Заголовок перед запросом к API (attempt > 1 — повтор формата)."""
+
+    def waiting_first_token(self, seconds: int) -> None:
+        """Таймер ожидания первого токена ответа (вызов каждые 30 секунд)."""
+
+    def delta(self, kind: str, text: str) -> None:
+        """Дельта стрима: kind = "reasoning" | "content"."""
+
+    def event(self, text: str) -> None:
+        """Короткое служебное событие (материализация, механический гейт)."""
+
+
 class Pipeline:
     """Цикл запуска субагентов с гейт-проверками и ведением состояния."""
 
@@ -136,6 +167,8 @@ class Pipeline:
         session_log: SessionLog | None = None,
         workspace: Workspace | None = None,
         materializer: Materializer | None = None,
+        brief: str = "",
+        progress: ProgressReporter | None = None,
     ) -> None:
         self._client = client
         self._states = state_manager
@@ -146,6 +179,10 @@ class Pipeline:
         self._session_log = session_log
         self._mech = MechanicalGates(workspace) if workspace is not None else None
         self._materializer = materializer
+        #: Продуктовый бриф (проектная схема): секция в каждом промпте.
+        self._brief = brief
+        #: Живой прогресс хода в терминале (стриминг, О-3 пилота).
+        self._progress = progress
         #: Одноразовый факт механического гейта для следующего промпта.
         self._feedback = ""
         #: Одноразовый факт материализации кода для следующего промпта.
@@ -160,7 +197,7 @@ class Pipeline:
 
         system_prompt = persona.system_prompt + build_format_directive(spec)
         user_message = self._ctx.build_user_message(
-            task, self._ctx.compress_history(state.history)
+            task, self._ctx.compress_history(state.history), brief=self._brief
         )
         facts = [fact for fact in (self._feedback, self._mat_feedback) if fact]
         if facts:
@@ -172,6 +209,7 @@ class Pipeline:
 
         marker: Marker | None = None
         response = ""
+        reasoning_content = ""
         attempts = 0
         total_tokens = 0
         max_attempts = 1 + self._format_retries
@@ -183,14 +221,32 @@ class Pipeline:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message + reminder},
             ]
-            result = await self._client.chat(
-                messages=last_messages,
-                max_tokens=spec.max_tokens,
-                thinking="enabled",
-                reasoning_effort=spec.reasoning_effort,
-            )
+            if self._progress is not None:
+                self._progress.turn_start(agent.value, spec, attempts, max_attempts)
+            result = await self._call_model(last_messages, spec)
             response = result.content
+            reasoning_content = getattr(result, "reasoning_content", "")
             total_tokens = result.total_tokens
+            if not response.strip():
+                # И-2 пилота: диагностика пустого ответа — событие в протокол
+                # сессии (finish_reason и токены), чтобы причина была видна
+                # постфактум без обращения к сырым логам httpx.
+                logger.warning(
+                    "Попытка %s/%s: модель вернула пустой ответ "
+                    "(finish_reason=%r, completion_tokens=%s)",
+                    attempts,
+                    max_attempts,
+                    result.finish_reason,
+                    result.completion_tokens,
+                )
+                if self._session_log is not None:
+                    self._session_log.log_event(
+                        "empty_response",
+                        f"{agent.value}: finish_reason="
+                        f"{result.finish_reason or 'n/a'}, "
+                        f"completion_tokens={result.completion_tokens}, "
+                        f"total_tokens={result.total_tokens}",
+                    )
             try:
                 marker = parse_marker(response)
                 break
@@ -207,6 +263,7 @@ class Pipeline:
         turn = TurnResult(
             from_agent=agent,
             response=response,
+            reasoning_content=reasoning_content,
             attempts=attempts,
             marker=marker,
             messages=last_messages,
@@ -215,6 +272,53 @@ class Pipeline:
         if marker is not None:
             turn.gate = self._gates.check_turn(agent, marker, response)
         return turn
+
+    async def _call_model(self, messages: list[dict], spec: AgentSpec) -> object:
+        """Запрос к API: стрим при поддержке клиентом, иначе обычный chat.
+
+        Клиент с chat_stream() получает дельты reasoning/content,
+        транслируемые в прогресс (О-3: живой ход модели в терминале);
+        клиент без chat_stream() (заглушки dry-run, старый контракт)
+        работает как раньше через chat().
+        """
+        chat_stream = getattr(self._client, "chat_stream", None)
+        kwargs = dict(
+            max_tokens=spec.max_tokens,
+            thinking="enabled",
+            reasoning_effort=spec.reasoning_effort,
+        )
+        if chat_stream is None:
+            return await self._client.chat(messages=messages, **kwargs)
+        return await self._run_stream(chat_stream, messages, kwargs)
+
+    async def _run_stream(self, chat_stream, messages: list[dict], kwargs: dict):
+        """Стриминг с таймером ожидания первого токена (каждые 30 секунд)."""
+        first_token = asyncio.Event()
+        heartbeat: asyncio.Task | None = None
+        progress = self._progress
+
+        if progress is not None:
+
+            async def _heartbeat() -> None:
+                waited = 0
+                while not first_token.is_set():
+                    await asyncio.sleep(30)
+                    waited += 30
+                    progress.waiting_first_token(waited)
+
+            heartbeat = asyncio.create_task(_heartbeat())
+
+        def _on_delta(kind: str, text: str) -> None:
+            first_token.set()
+            if progress is not None:
+                progress.delta(kind, text)
+
+        try:
+            return await chat_stream(messages=messages, on_delta=_on_delta, **kwargs)
+        finally:
+            first_token.set()
+            if heartbeat is not None:
+                heartbeat.cancel()
 
     async def step(self, task: str) -> StepOutcome:
         """Один шаг конвейера: ход, гейт, обновление состояния.
@@ -271,6 +375,8 @@ class Pipeline:
             if mat.written or mat.rejected or mat.bootstrapped:
                 if self._session_log is not None:
                     self._session_log.log_event("materialize", mat.describe())
+                if self._progress is not None:
+                    self._progress.event(f"материализация: {mat.describe()}")
                 self._mat_feedback = f"ФАКТ (материализация): {mat.describe()}."
         if self._mech is not None:
             # Механический гейт (Этап 5): flutter analyze для Кодера,
@@ -278,12 +384,13 @@ class Pipeline:
             # факт для следующего промпта; провал возвращает задачу агенту.
             mech = self._mech.check(turn.from_agent, marker.status)
             if mech is not None:
+                verdict = "OK" if mech.ok else f"код {mech.returncode}"
                 if self._session_log is not None:
                     self._session_log.log_event(
-                        "mechanical_gate",
-                        f"`{mech.command}` -> "
-                        + ("OK" if mech.ok else f"код {mech.returncode}"),
+                        "mechanical_gate", f"`{mech.command}` -> {verdict}"
                     )
+                if self._progress is not None:
+                    self._progress.event(f"{mech.command} -> {verdict}")
                 if not mech.ok:
                     loops = self._states.increment_error_loop()
                     self._record(
@@ -361,6 +468,7 @@ class Pipeline:
             from_agent=turn.from_agent.value,
             messages=turn.messages,
             response=turn.response,
+            reasoning=turn.reasoning_content,
             marker=turn.marker.raw if turn.marker is not None else "",
             gate_reason=(
                 turn.gate.reason if turn.gate is not None else "маркер не распознан"

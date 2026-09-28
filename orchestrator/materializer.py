@@ -30,8 +30,9 @@ from .workspace import Workspace, tail
 
 logger = logging.getLogger("orchestrator.materializer")
 
-#: Платформы каркаса flutter create (лёгкий набор для офлайн-приложений).
-DEFAULT_PLATFORMS = ("web", "windows")
+#: Платформа каркаса flutter create — решение Product Owner: разработка пилота
+#: заточена на Android (web/windows не создаются; analyze/test не требуют Android SDK).
+DEFAULT_PLATFORMS = ("android",)
 
 #: Заголовок-путь: 2-4 решётки + путь с расширением (### lib/main.dart).
 _PATH_HEADING_RE = re.compile(r"^#{2,4}\s+(\S+\.[A-Za-z0-9]+)\s*$")

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from .agent_registry import TERMINAL_STATUSES, get_spec
 from .markers import Marker
-from .models import AgentName
+from .models import AgentName, AgentStatus
 
 logger = logging.getLogger("orchestrator.gatekeeper")
 
@@ -46,6 +46,23 @@ class Gatekeeper:
         """Проверить допустимость передачи по паспорту агента-отправителя."""
         spec = get_spec(from_agent)
         target = marker.transfer_to
+
+        # О-4 пилота (сессия 4): гейт не различал «этап завершён» и «проект
+        # завершён» — Планировщик закрыл весь конвейер статусом DONE после
+        # готового ТЗ. DONE зарезервирован за Фасилитатором как единой
+        # точкой закрытия проекта; субагенты завершают этап передачей
+        # [STATUS: IN_PROGRESS] Фасилитатору.
+        if (
+            marker.status is AgentStatus.DONE
+            and from_agent is not AgentName.FACILITATOR
+        ):
+            return GateResult(
+                False,
+                f"Статус DONE зарезервирован за Agent_Facilitator "
+                f"(финальное закрытие проекта). Агент {from_agent.value} "
+                f"завершает свой этап передачей [STATUS: IN_PROGRESS] "
+                f"Фасилитатору.",
+            )
 
         if marker.status in TERMINAL_STATUSES:
             if target is AgentName.FACILITATOR:

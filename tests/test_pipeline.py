@@ -15,8 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import ProgressCollector, ScriptedStreamClient
 from orchestrator.models import AgentName, AgentStatus
 from orchestrator.pipeline import Pipeline
+from orchestrator.session_log import SessionLog
 from orchestrator.state_manager import StateManager
 
 F_SECTIONS = "## РЕЗЮМЕ\nкоординация\n## ПЕРЕДАЧА\nпередача дальше"
@@ -45,6 +47,7 @@ class ScriptedClient:
             prompt_tokens=10,
             completion_tokens=32,
             total_tokens=42,
+            finish_reason="stop",
         )
 
 
@@ -171,3 +174,130 @@ class TestErrorLoopBlocked:
         assert state.active_agent is AgentName.CODER  # задача возвращена
         assert state.error_loop_count == 1
         assert any(h.event == "gate_returned" for h in state.history)
+
+
+class TestEmptyResponseLogging:
+    """И-2 пилота: пустой ответ модели фиксируется в протокол сессии."""
+
+    def test_empty_response_logged_with_details(self, make_state):
+        class FakeSessionLog:
+            def __init__(self) -> None:
+                self.events: list[tuple[str, str]] = []
+
+            def log_event(self, name: str, details: str) -> None:
+                self.events.append((name, details))
+
+        fake_log = FakeSessionLog()
+        client = ScriptedClient(["", "", ""])  # все 3 попытки пустые
+        turn = asyncio.run(
+            Pipeline(client, make_state(), session_log=fake_log).run_turn("задача")
+        )
+        assert turn.marker is None
+        assert turn.attempts == 3  # 1 запрос + 2 повтора с напоминанием
+        names = [name for name, _ in fake_log.events]
+        assert names.count("empty_response") == 3
+        assert "finish_reason=" in fake_log.events[0][1]
+        assert "completion_tokens=32" in fake_log.events[0][1]
+
+    def test_nonempty_response_not_logged_as_empty(self, make_state):
+        class FakeSessionLog:
+            def __init__(self) -> None:
+                self.events: list[tuple[str, str]] = []
+
+            def log_event(self, name: str, details: str) -> None:
+                self.events.append((name, details))
+
+        fake_log = FakeSessionLog()
+        client = ScriptedClient([FULL_CYCLE[0]])
+        asyncio.run(
+            Pipeline(client, make_state(), session_log=fake_log).run_turn("задача")
+        )
+        assert fake_log.events == []
+
+
+class TestSubagentDoneRejected:
+    """О-4 пилота (сессия 4): DONE Планировщика закрывал весь конвейер.
+    Теперь гейт возвращает задачу — сессия продолжается до IN_PROGRESS."""
+
+    def test_planner_done_returns_task_not_terminal(self, make_state):
+        sm = make_state(active_agent="Agent_Planner")
+        client = ScriptedClient(
+            [
+                reply("Agent_Facilitator", "DONE", P_SECTIONS),  # отклонено гейтом
+                reply("Agent_Facilitator", "IN_PROGRESS", P_SECTIONS),  # корректно
+            ]
+        )
+        report = asyncio.run(Pipeline(client, sm, max_turns=2).run("задача"))
+        # Лимит ходов исчерпан, терминала DONE не было — статус IN_PROGRESS.
+        assert report.final_status is AgentStatus.IN_PROGRESS
+        state = sm.load()
+        assert state.active_agent is AgentName.FACILITATOR
+        events = [h.event for h in state.history]
+        assert events.count("gate_returned") == 1
+        assert "handoff" in events
+
+
+class TestLiveProgressAndBrief:
+    """О-3: стриминг дельт в прогресс; проектная схема: бриф в промпте."""
+
+    def test_stream_client_used_with_progress(self, make_state):
+        progress = ProgressCollector()
+        client = ScriptedStreamClient([reply("Agent_Planner", "STARTED", F_SECTIONS)])
+        turn = asyncio.run(
+            Pipeline(client, make_state(), progress=progress).run_turn("задача")
+        )
+        assert progress.turns_started == [("Agent_Facilitator", 1, 3)]
+        kinds = [kind for kind, _ in progress.deltas]
+        assert "reasoning" in kinds and "content" in kinds
+        streamed = "".join(text for kind, text in progress.deltas if kind == "content")
+        assert streamed == turn.response
+        assert turn.reasoning_content == "обдумываю задачу"
+        assert progress.waiting == []  # дельты пришли раньше таймера (30 с)
+
+    def test_plain_client_without_stream_still_works(self, make_state):
+        client = ScriptedClient([FULL_CYCLE[0]])
+        turn = asyncio.run(Pipeline(client, make_state()).run_turn("задача"))
+        assert turn.marker is not None
+        assert turn.reasoning_content == ""  # у обычного chat() нет рассуждений
+
+    def test_brief_injected_into_prompt(self, make_state):
+        client = ScriptedClient([FULL_CYCLE[0]])
+        asyncio.run(
+            Pipeline(
+                client, make_state(), brief="Аудитория: беременные женщины"
+            ).run_turn("задача")
+        )
+        user_message = client.calls[0]["messages"][1]["content"]
+        assert "ПРОДУКТОВЫЙ БРИФ" in user_message
+        assert "беременные женщины" in user_message
+        assert user_message.index("ПРОДУКТОВЫЙ БРИФ") < user_message.index(
+            "АКТУАЛЬНАЯ ЗАДАЧА"
+        )
+
+    def test_no_brief_keeps_prompt_clean(self, make_state):
+        client = ScriptedClient([FULL_CYCLE[0]])
+        asyncio.run(Pipeline(client, make_state()).run_turn("задача"))
+        assert "ПРОДУКТОВЫЙ БРИФ" not in client.calls[0]["messages"][1]["content"]
+
+    def test_reasoning_logged_collapsed_to_session(self, tmp_path, make_state):
+        log = SessionLog(tmp_path / "logs", task="задача")
+        client = ScriptedStreamClient([FULL_CYCLE[0]])
+        asyncio.run(
+            Pipeline(client, make_state(), session_log=log).step("задача")
+        )
+        text = log.path.read_text(encoding="utf-8")
+        assert "### Рассуждения модели (свёрнуто)" in text
+        assert "обдумываю задачу" in text
+
+    def test_format_retry_numbered_in_turn_start(self, make_state):
+        progress = ProgressCollector()
+        client = ScriptedClient(
+            ["без маркера", FULL_CYCLE[0]]
+        )
+        asyncio.run(
+            Pipeline(client, make_state(), progress=progress).run_turn("задача")
+        )
+        assert progress.turns_started == [
+            ("Agent_Facilitator", 1, 3),
+            ("Agent_Facilitator", 2, 3),
+        ]

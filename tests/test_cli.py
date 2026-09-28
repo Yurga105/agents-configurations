@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from conftest import (
     F_SECTIONS,
     P_SECTIONS,
@@ -16,7 +18,12 @@ from conftest import (
     reply,
 )
 
-from orchestrator.cli import extract_question, run_session
+from orchestrator.cli import (
+    ProjectError,
+    extract_question,
+    resolve_project,
+    run_session,
+)
 from orchestrator.pipeline import Pipeline
 from orchestrator.session_log import SessionLog
 
@@ -77,10 +84,13 @@ class TestExtractQuestion:
 
 class TestAutoMode:
     def test_auto_runs_to_done_without_confirmations(self, make_state):
+        # DONE — терминал Фасилитатора: субагенты завершают этап IN_PROGRESS
+        # (гейт отклоняет DONE от субагентов, О-4 пилота).
         client = ScriptedClient(
             [
                 reply("Agent_Planner", "STARTED", F_SECTIONS),
-                reply("Agent_Facilitator", "DONE", P_SECTIONS),
+                reply("Agent_Facilitator", "IN_PROGRESS", P_SECTIONS),
+                reply("Agent_Facilitator", "DONE", F_SECTIONS),
             ]
         )
         ui = FakeUI()
@@ -144,19 +154,22 @@ class TestAutoMode:
 
 class TestStepMode:
     def test_step_mode_confirms_each_handoff(self, make_state):
+        # Две нетерминальные передачи — два подтверждения; терминал DONE
+        # от Фасилитатора завершает сессию без подтверждения.
         client = ScriptedClient(
             [
                 reply("Agent_Planner", "STARTED", F_SECTIONS),
-                reply("Agent_Facilitator", "DONE", P_SECTIONS),
+                reply("Agent_Facilitator", "IN_PROGRESS", P_SECTIONS),
+                reply("Agent_Facilitator", "DONE", F_SECTIONS),
             ]
         )
-        ui = FakeUI(decisions=["continue"])
+        ui = FakeUI(decisions=["continue", "continue"])
         result = asyncio.run(
             run_session(
                 Pipeline(client, make_state()), ui, "задача", mode="STEP"
             )
         )
-        assert ui.confirmations == 1
+        assert ui.confirmations == 2
         assert result.final_status == "DONE"
 
     def test_step_switches_to_auto_on_request(self, make_state):
@@ -241,3 +254,49 @@ class TestSessionLogIntegration:
         assert "## Итог сессии" in text
         assert "Ходов конвейера: 2" in text
         assert "Ответов Product Owner: 1" in text
+
+
+class TestResolveProject:
+    """Проектная схема запуска: одна папка = один продукт (fail fast)."""
+
+    @staticmethod
+    def _make_project(tmp_path, name="pregnancy-tracker"):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "product_brief.md").write_text(
+            "# Бриф\nЦель: трекер беременности.", encoding="utf-8"
+        )
+        return root
+
+    def test_layout_inside_project_folder(self, tmp_path):
+        root = self._make_project(tmp_path)
+        ctx = resolve_project(str(root))
+        assert ctx.root == root.resolve()
+        assert ctx.project_name == "pregnancy_tracker"
+        assert (
+            ctx.state_file == root.resolve() / ".ai_workforce" / "project_state.json"
+        )
+        assert ctx.workspace_path == root.resolve() / "workspace"
+        assert ctx.log_dir == root.resolve() / "logs"
+        assert "трекер беременности" in ctx.brief
+
+    def test_missing_brief_fails_fast(self, tmp_path):
+        root = tmp_path / "empty-project"
+        root.mkdir()
+        with pytest.raises(ProjectError, match="product_brief"):
+            resolve_project(str(root))
+
+    def test_empty_brief_rejected(self, tmp_path):
+        root = tmp_path / "empty-brief"
+        root.mkdir()
+        (root / "product_brief.md").write_text("   \n", encoding="utf-8")
+        with pytest.raises(ProjectError, match="пуст"):
+            resolve_project(str(root))
+
+    def test_missing_folder_rejected(self, tmp_path):
+        with pytest.raises(ProjectError, match="Папка проекта не найдена"):
+            resolve_project(str(tmp_path / "no-such-project"))
+
+    def test_cyrillic_folder_falls_back_to_safe_name(self, tmp_path):
+        root = self._make_project(tmp_path, name="Моё приложение")
+        assert resolve_project(str(root)).project_name == "app"

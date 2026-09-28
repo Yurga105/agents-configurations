@@ -57,13 +57,44 @@ class TestSectionGate:
 class TestTurnGate:
     def test_turn_combines_handoff_and_sections(self):
         marker = parse_marker(
-            f"[TRANSFER_TO: Agent_Facilitator][STATUS: DONE]\n{PLANNER_SECTIONS}"
+            f"[TRANSFER_TO: Agent_Facilitator][STATUS: IN_PROGRESS]\n{PLANNER_SECTIONS}"
         )
         assert gk.check_turn(AgentName.PLANNER, marker, PLANNER_SECTIONS).passed
 
     def test_turn_fails_on_handoff_even_with_sections(self):
         marker = parse_marker("[TRANSFER_TO: Agent_Tester][STATUS: IN_PROGRESS]")
         assert not gk.check_turn(AgentName.PLANNER, marker, PLANNER_SECTIONS).passed
+
+
+class TestDoneReservedForFacilitator:
+    """О-4 пилота (сессия 4): DONE субагента закрывал весь конвейер.
+    Теперь DONE зарезервирован за Фасилитатором; субагенту гейт
+    возвращает задачу с требованием [STATUS: IN_PROGRESS]."""
+
+    def test_planner_done_rejected(self):
+        marker = parse_marker("[TRANSFER_TO: Agent_Facilitator][STATUS: DONE]")
+        result = gk.check_handoff(AgentName.PLANNER, marker)
+        assert not result.passed
+        assert "DONE зарезервирован" in result.reason
+        assert "IN_PROGRESS" in result.reason
+
+    def test_coder_done_rejected(self):
+        marker = parse_marker("[TRANSFER_TO: Agent_Facilitator][STATUS: DONE]")
+        assert not gk.check_handoff(AgentName.CODER, marker).passed
+
+    def test_facilitator_done_allowed(self):
+        marker = parse_marker("[TRANSFER_TO: Agent_Facilitator][STATUS: DONE]")
+        assert gk.check_handoff(AgentName.FACILITATOR, marker).passed
+
+    def test_tester_verified_still_allowed(self):
+        marker = parse_marker("[TRANSFER_TO: Agent_Facilitator][STATUS: VERIFIED]")
+        assert gk.check_handoff(AgentName.TESTER, marker).passed
+
+    def test_planner_waiting_user_still_allowed(self):
+        marker = parse_marker(
+            "[TRANSFER_TO: Agent_Facilitator][STATUS: WAITING_USER]"
+        )
+        assert gk.check_handoff(AgentName.PLANNER, marker).passed
 
 
 class TestLoopGate:

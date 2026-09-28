@@ -66,14 +66,24 @@ class ContextManager:
         )
         return f"{summary}\n{kept_text}"
 
-    def build_user_message(self, task: str, history_text: str) -> str:
-        """Пользовательское сообщение: актуальная задача + сжатая история."""
-        message = (
-            "АКТУАЛЬНАЯ ЗАДАЧА:\n"
-            f"{task.strip()}\n\n"
-            "ИСТОРИЯ ПРОЕКТА (сжата при необходимости):\n"
-            f"{history_text}"
-        )
+    def build_user_message(
+        self, task: str, history_text: str, brief: str | None = None
+    ) -> str:
+        """Пользовательское сообщение: бриф + задача + сжатая история.
+
+        brief — текст product_brief.md (проектная схема запуска): попадает
+        в каждый промпт отдельной секцией, чтобы субагенты сверялись с
+        видением Product Owner на каждом ходу конвейера.
+        """
+        parts: list[str] = []
+        if brief and brief.strip():
+            parts.append(
+                "ПРОДУКТОВЫЙ БРИФ (product_brief.md от Product Owner):\n"
+                f"{brief.strip()}"
+            )
+        parts.append("АКТУАЛЬНАЯ ЗАДАЧА:\n" f"{task.strip()}")
+        parts.append("ИСТОРИЯ ПРОЕКТА (сжата при необходимости):\n" f"{history_text}")
+        message = "\n\n".join(parts)
         return self.truncate(message, self.budget_chars)
 
     @staticmethod

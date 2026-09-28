@@ -19,8 +19,16 @@ flutter --version; версии фиксируются в протоколе) и
 механические гейты: flutter analyze для Кодера, flutter test для
 вердикта VERIFIED Тестера (отключаются флагом --no-mechanical).
 
-Запуск: python -m orchestrator.cli [--task ...] [--mode AUTO|STEP]
-        [--no-mechanical].
+О-3 (стриминг): ходы модели идут в терминал live — рассуждения серым
+потоком, видимый ответ обычным текстом (ConsoleProgress + chat_stream).
+
+Проектная схема запуска: --project <путь к папке продукта> с обязательным
+product_brief.md внутри; состояние (.ai_workforce/), workspace/ и logs/
+живут в папке проекта; бриф подкладывается секцией в каждый промпт;
+--task при этом опционален. Без --project фабрика работает как раньше.
+
+Запуск: python -m orchestrator.cli [--project <путь>] [--task ...]
+        [--mode AUTO|STEP] [--no-mechanical].
 """
 
 from __future__ import annotations
@@ -28,16 +36,25 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import re
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from .agent_registry import AgentSpec
 from .config import ConfigError, REPO_ROOT, load_config
 from .materializer import Materializer
 from .models import AgentStatus
-from .pipeline import KIND_HANDOFF, KIND_TERMINAL, Pipeline, StepOutcome
+from .pipeline import (
+    KIND_HANDOFF,
+    KIND_TERMINAL,
+    Pipeline,
+    ProgressReporter,
+    StepOutcome,
+)
 from .session_log import SessionLog
-from .state_manager import StateManager
+from .state_manager import StateManager, default_state
 from .zai_client import ZaiClient, ZaiClientError
 from .workspace import Workspace
 
@@ -47,6 +64,14 @@ logger = logging.getLogger("orchestrator.cli")
 DEFAULT_MAX_SESSION_STEPS = 30
 
 STATE_FILE = REPO_ROOT / ".ai_workforce" / "project_state.json"
+
+#: Задача по умолчанию для проектного запуска: бриф уже в каждом промпте,
+#: --task становится опциональным уточнением Product Owner.
+DEFAULT_PROJECT_TASK = (
+    "Реализовать продукт проекта «{name}» строго по продуктовому брифу "
+    "(секция ПРОДУКТОВЫЙ БРИФ в каждом промпте); при неоднозначностях "
+    "задавайте вопросы Product Owner."
+)
 
 _QUESTION_RE = re.compile(
     r"##\s*ВОПРОС[^\n]*\n(?P<body>.*?)(?=\n##\s|\Z)", re.IGNORECASE | re.DOTALL
@@ -79,6 +104,64 @@ class SessionResult:
     reason: str
     turns: int = 0
     user_answers: list[str] = field(default_factory=list)
+
+
+class ProjectError(Exception):
+    """Проект не принят: нет папки, нет брифа или бриф пуст."""
+
+
+@dataclass(frozen=True)
+class ProjectContext:
+    """Пути и бриф проекта при проектной схеме запуска (--project).
+
+    Одна папка = один продукт: состояние (.ai_workforce/), рабочее
+    окружение (workspace/) и протоколы (logs/) живут внутри папки
+    проекта; product_brief.md обязателен и подкладывается секцией
+    в каждый промпт субагентам.
+    """
+
+    root: Path
+    brief: str
+    project_name: str
+    state_file: Path
+    workspace_path: Path
+    log_dir: Path
+
+
+def _project_name_from(folder_name: str) -> str:
+    """Имя проекта для state/flutter create: [a-z0-9_], непустое."""
+    lowered = folder_name.strip().lower()
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", lowered).strip("_")
+    return cleaned or "app"
+
+
+def resolve_project(raw_path: str) -> ProjectContext:
+    """Проверить папку проекта и собрать контекст (fail fast).
+
+    Бриф обязателен: без него фабрика не знает, ЧТО строить, и честно
+    отказывается стартовать вместо выдумывания собственного ТЗ.
+    """
+    root = Path(raw_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ProjectError(f"Папка проекта не найдена: {root}")
+    brief_path = root / "product_brief.md"
+    if not brief_path.is_file():
+        raise ProjectError(
+            f"В папке проекта нет product_brief.md ({brief_path}). Опишите "
+            "в брифе цель продукта, аудиторию, функции и ограничения — "
+            "фабрика не стартует без него."
+        )
+    brief = brief_path.read_text(encoding="utf-8").strip()
+    if not brief:
+        raise ProjectError(f"product_brief.md пуст: {brief_path}")
+    return ProjectContext(
+        root=root,
+        brief=brief,
+        project_name=_project_name_from(root.name),
+        state_file=root / ".ai_workforce" / "project_state.json",
+        workspace_path=root / "workspace",
+        log_dir=root / "logs",
+    )
 
 
 class ConsoleUI:
@@ -154,6 +237,47 @@ def _describe_transfer(outcome: StepOutcome) -> tuple[str, str]:
     return transfer, gate
 
 # === PART 2 ===
+
+
+class ConsoleProgress(ProgressReporter):
+    """Живой прогресс хода конвейера в терминале (О-3, стриминг).
+
+    Рассуждения модели стримятся приглушённым серым цветом, видимый
+    ответ — обычным; до первого токена каждые 30 секунд печатается
+    таймер ожидания. Ошибки вывода поглощаются: прогресс не имеет
+    права ломать ход конвейера.
+    """
+
+    _GRAY = "\033[90m"
+    _RESET = "\033[0m"
+
+    def __init__(self) -> None:
+        self._color = sys.stdout.isatty()
+
+    def turn_start(
+        self, agent: str, spec: AgentSpec, attempt: int, max_attempts: int
+    ) -> None:
+        suffix = "" if attempt <= 1 else f" | повтор формата {attempt}/{max_attempts}"
+        print(
+            f"\n——— {agent}{suffix} "
+            f"(effort={spec.reasoning_effort}, max_tokens={spec.max_tokens}) ———"
+        )
+
+    def waiting_first_token(self, seconds: int) -> None:
+        print(f"  ⏳ ждём первый токен ответа… {seconds} с")
+
+    def delta(self, kind: str, text: str) -> None:
+        try:
+            if kind == "reasoning" and self._color:
+                sys.stdout.write(self._GRAY + text + self._RESET)
+            else:
+                sys.stdout.write(text)
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+
+    def event(self, text: str) -> None:
+        print(f"  · {text}")
 
 
 async def run_session(
@@ -233,7 +357,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--task",
-        help="задача для фабрики (без флага будет запрошена вводом)",
+        help="задача для фабрики (без флага будет запрошена вводом; "
+        "с --task в проекте — уточнение к брифу)",
+    )
+    parser.add_argument(
+        "--project",
+        help="папка проекта (одна папка = один продукт): требует "
+        "product_brief.md; state/workspace/logs размещаются в ней",
     )
     parser.add_argument(
         "--mode",
@@ -267,32 +397,55 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Конфигурация недоступна: {error}")
         return 2
 
+    # Проектная схема запуска: одна папка = один продукт (fail fast без брифа).
+    project: ProjectContext | None = None
+    if args.project:
+        try:
+            project = resolve_project(args.project)
+        except ProjectError as error:
+            print(f"Проект не принят: {error}")
+            return 2
+
     mode = args.mode or config.pipeline_mode
-    state_manager = StateManager(STATE_FILE)
+    if project is not None:
+        state_manager = StateManager(project.state_file)
+        fallback = default_state(project.project_name)
+    else:
+        state_manager = StateManager(STATE_FILE)
+        fallback = None
     try:
         state = state_manager.load()
     except Exception:
-        state = state_manager.load_or_recover()
+        state = state_manager.load_or_recover(fallback)
 
-    task = args.task
-    if not task:
-        try:
-            task = input("Опишите задачу для фабрики: ").strip()
-        except EOFError:
-            task = ""
+    if project is not None:
+        task = args.task or DEFAULT_PROJECT_TASK.format(name=project.project_name)
+    else:
+        task = args.task
+        if not task:
+            try:
+                task = input("Опишите задачу для фабрики: ").strip()
+            except EOFError:
+                task = ""
     if not task:
         print("Пустая задача — сессия отменена.")
         return 2
 
+    brief = project.brief if project is not None else ""
     session_log = SessionLog(
-        config.log_dir, task=task, model=config.zai_model, mode=mode
+        project.log_dir if project is not None else config.log_dir,
+        task=task,
+        model=config.zai_model,
+        mode=mode,
+        brief=brief,
     )
 
     # Этап 5: рабочее окружение Flutter и механические гейты.
     workspace = None
     if not args.no_mechanical:
         workspace = Workspace(
-            config.workspace_path, flutter_executable=config.flutter_path or None
+            project.workspace_path if project is not None else config.workspace_path,
+            flutter_executable=config.flutter_path or None,
         )
         workspace.ensure()
         flutter_env = workspace.check_flutter_env()
@@ -311,10 +464,22 @@ def main(argv: list[str] | None = None) -> int:
         session_log=session_log,
         workspace=workspace,
         materializer=materializer,
+        brief=brief,
+        progress=ConsoleProgress(),
     )
     ui = ConsoleUI()
 
-    print(f"Фабрика AaaT | модель: {config.zai_model} | режим: {mode}")
+    if sys.platform == "win32":
+        # Включение обработки ANSI-кодов в терминале Windows
+        # (серый поток рассуждений модели).
+        os.system("")
+    header = f"Фабрика AaaT | модель: {config.zai_model} | режим: {mode}"
+    if project is not None:
+        header += (
+            f"\nПроект: {project.root}"
+            f"\nБриф: product_brief.md, {len(project.brief)} символов"
+        )
+    print(header)
     try:
         result = asyncio.run(
             run_session(

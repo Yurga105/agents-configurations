@@ -80,26 +80,80 @@ class TestSessionLogTurns:
         assert "VERIFIED" in text
 
 
+class TestSessionLogBrief:
+    """Проектная схема: бриф фиксируется в шапке протокола сессии."""
+
+    def test_brief_in_header(self, tmp_path):
+        log = SessionLog(tmp_path, task="t", brief="# Цель\nТрекер беременности")
+        text = log.path.read_text(encoding="utf-8")
+        assert "## Продуктовый бриф (product_brief.md)" in text
+        assert "Трекер беременности" in text
+
+    def test_no_brief_no_header_section(self, tmp_path):
+        log = SessionLog(tmp_path, task="t")
+        assert "Продуктовый бриф" not in log.path.read_text(encoding="utf-8")
+
+
+class TestSessionLogReasoning:
+    """О-3: рассуждения модели в протоколе — свёрнуто, не полным потоком."""
+
+    def test_long_reasoning_collapsed_with_counter(self, tmp_path):
+        log = SessionLog(tmp_path, task="t")
+        log.log_turn(
+            from_agent="Agent_Planner",
+            messages=[{"role": "user", "content": "задача"}],
+            response="ответ",
+            reasoning="д" * 2000,
+        )
+        text = log.path.read_text(encoding="utf-8")
+        assert "### Рассуждения модели (свёрнуто)" in text
+        assert "всего 2000 символов" in text
+        assert "д" * 2000 not in text
+        assert text.index("Рассуждения модели") < text.index("### Ответ модели")
+
+    def test_short_reasoning_kept_full(self, tmp_path):
+        log = SessionLog(tmp_path, task="t")
+        log.log_turn(
+            from_agent="Agent_Planner",
+            messages=[{"role": "user", "content": "задача"}],
+            response="ответ",
+            reasoning="короткое рассуждение",
+        )
+        assert "короткое рассуждение" in log.path.read_text(encoding="utf-8")
+
+    def test_no_reasoning_no_section(self, tmp_path):
+        log = SessionLog(tmp_path, task="t")
+        log.log_turn(
+            from_agent="Agent_Planner",
+            messages=[{"role": "user", "content": "задача"}],
+            response="ответ",
+        )
+        assert "Рассуждения модели" not in log.path.read_text(encoding="utf-8")
+
+
 class TestPipelineSessionLogIntegration:
     def test_pipeline_logs_every_turn(self, tmp_path, make_state):
+        # DONE — терминал Фасилитатора (третий ход); субагенты завершают
+        # этап передачей IN_PROGRESS (О-4: DONE субагента гейт отклоняет).
         client = ScriptedClient(
             [
                 reply("Agent_Planner", "STARTED", F_SECTIONS),
-                reply("Agent_Facilitator", "DONE", P_SECTIONS),
+                reply("Agent_Facilitator", "IN_PROGRESS", P_SECTIONS),
+                reply("Agent_Facilitator", "DONE", F_SECTIONS),
             ]
         )
         log = SessionLog(tmp_path / "logs", task="задача")
         report = asyncio.run(
-            Pipeline(client, make_state(), session_log=log, max_turns=2).run(
+            Pipeline(client, make_state(), session_log=log, max_turns=3).run(
                 "задача"
             )
         )
         assert report.final_status.value == "DONE"
         text = log.path.read_text(encoding="utf-8")
-        assert text.count("## Ход") == 2
-        assert text.count("### Промпт [system]") == 2
-        assert text.count("### Промпт [user]") == 2
-        assert text.count("### Ответ модели") == 2
+        assert text.count("## Ход") == 3
+        assert text.count("### Промпт [system]") == 3
+        assert text.count("### Промпт [user]") == 3
+        assert text.count("### Ответ модели") == 3
         # Воспроизводимость: промпты содержат персону и задачу
         assert "ФАСИЛИТАТОР" in text
         assert "задача" in text

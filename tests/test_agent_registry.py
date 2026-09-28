@@ -71,3 +71,25 @@ class TestFormatDirective:
         directive = build_format_directive(get_spec(AgentName.TESTER))
         for status in AgentStatus:
             assert status.value in directive
+
+
+class TestTokenBudgets:
+    """И-2 пилота: бюджета max_tokens должно хватать на reasoning + ответ,
+    а reasoning_effort="max" выжигает лимит дотла (glm-5.3 always-thinking).
+    """
+
+    @pytest.mark.parametrize(
+        "agent, floor",
+        [
+            (AgentName.FACILITATOR, 2048),
+            (AgentName.PLANNER, 16384),
+            (AgentName.CODER, 16384),
+            (AgentName.TESTER, 8192),
+        ],
+    )
+    def test_token_budget_floors(self, agent, floor):
+        assert get_spec(agent).max_tokens >= floor, agent
+
+    def test_no_agent_uses_max_reasoning_effort(self):
+        for spec in all_specs():
+            assert spec.reasoning_effort != "max", spec.agent

@@ -73,8 +73,10 @@ _REGISTRY: dict[AgentName, AgentSpec] = {
         pipeline_stage="PLANNING",
         required_sections=("## ФИЧИ", "## СХЕМА_ДАННЫХ", "## АРХИТЕКТУРА", "## ШАГИ"),
         handoff_targets=frozenset({AgentName.FACILITATOR}),
-        reasoning_effort="max",
-        max_tokens=8192,
+        # И-2 пилота: reasoning_effort="max" при max_tokens=8192 оставлял
+        # пустой content (весь бюджет уходил на рассуждения glm-5.3).
+        reasoning_effort="high",
+        max_tokens=16384,
     ),
     AgentName.CODER: AgentSpec(
         agent=AgentName.CODER,
@@ -83,7 +85,7 @@ _REGISTRY: dict[AgentName, AgentSpec] = {
         required_sections=("## ФАЙЛЫ", "## КОД"),
         handoff_targets=frozenset({AgentName.FACILITATOR}),
         reasoning_effort="high",
-        max_tokens=8192,
+        max_tokens=16384,
     ),
     AgentName.TESTER: AgentSpec(
         agent=AgentName.TESTER,
@@ -92,7 +94,7 @@ _REGISTRY: dict[AgentName, AgentSpec] = {
         required_sections=("## ВЕРДИКТ", "## ТЕСТЫ"),
         handoff_targets=frozenset({AgentName.FACILITATOR}),
         reasoning_effort="high",
-        max_tokens=4096,
+        max_tokens=8192,
     ),
 }
 
@@ -137,6 +139,15 @@ def build_format_directive(spec: AgentSpec) -> str:
     sections = "\n".join(f"- {name}" for name in spec.required_sections)
     targets = ", ".join(target.value for target in spec.handoff_targets)
     statuses = ", ".join(status.value for status in AgentStatus)
+    done_note = ""
+    if spec.agent is not AgentName.FACILITATOR:
+        # О-4 пилота: субагенты закрывали проект статусом DONE.
+        done_note = (
+            "   ВАЖНО: статус DONE зарезервирован за Фасилитатором\n"
+            "   (финальное закрытие всего проекта). Свой этап завершайте\n"
+            "   передачей [STATUS: IN_PROGRESS] Фасилитатору — маркер с\n"
+            "   DONE гейт вернёт вам задачу.\n"
+        )
     return (
         "\n\n--- ФОРМАТ ОТВЕТА (СТРОГО) ---\n"
         "1) Самая первая строка ответа — маркер передачи эстафеты:\n"
@@ -144,6 +155,7 @@ def build_format_directive(spec: AgentSpec) -> str:
         f"   Допустимые получатели для вас: {targets} либо "
         f"Agent_Facilitator при завершающем статусе.\n"
         f"   Допустимые статусы: {statuses}.\n"
+        f"{done_note}"
         "2) Далее — обязательные секции (заголовки без изменений):\n"
         f"{sections}\n"
         "3) Нарушение формата ведёт к автоматическому возврату задачи."

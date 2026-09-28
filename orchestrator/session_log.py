@@ -19,6 +19,21 @@ from pathlib import Path
 
 logger = logging.getLogger("orchestrator.session_log")
 
+#: Лимит записи рассуждений модели в протокол хода (О-3): полный поток
+#: наблюдается в терминале через стриминг, протоколу достаточно префикса.
+REASONING_LOG_LIMIT = 600
+
+
+def _short_reasoning(reasoning: str) -> str:
+    """Свёрнутые рассуждения: префикс и счётчик, а не полный поток."""
+    text = reasoning.strip()
+    if len(text) <= REASONING_LOG_LIMIT:
+        return text
+    return (
+        text[:REASONING_LOG_LIMIT]
+        + f"\n…[свёрнуто: всего {len(text)} символов; полный поток — терминал]"
+    )
+
 
 def _fence(text: str) -> str:
     """Ограждение код-блока, не конфликтующее с содержимым."""
@@ -34,6 +49,7 @@ class SessionLog:
         task: str,
         model: str = "",
         mode: str = "AUTO",
+        brief: str = "",
     ) -> None:
         self._dir = Path(log_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -47,18 +63,18 @@ class SessionLog:
         self._path = path
         self._turns = 0
 
-        self._append(
-            "\n".join(
-                [
-                    f"# Протокол сессии AaaT — {stamp}",
-                    f"- Дата: {datetime.now().isoformat(timespec='seconds')}",
-                    f"- Модель: {model or '—'}",
-                    f"- Режим: {mode}",
-                    f"- Задача: {task}",
-                    "",
-                ]
-            )
-        )
+        header = [
+            f"# Протокол сессии AaaT — {stamp}",
+            f"- Дата: {datetime.now().isoformat(timespec='seconds')}",
+            f"- Модель: {model or '—'}",
+            f"- Режим: {mode}",
+            f"- Задача: {task}",
+        ]
+        if brief.strip():
+            # Проектная схема запуска: бриф фиксируется в шапке протокола,
+            # чтобы видение Product Owner было частью документа сессии.
+            header += ["", "## Продуктовый бриф (product_brief.md)", brief.strip()]
+        self._append("\n".join(header + [""]))
         logger.info("Протокол сессии открыт: %s", self._path)
 
     @property
@@ -74,11 +90,12 @@ class SessionLog:
         from_agent: str,
         messages: list[dict],
         response: str,
+        reasoning: str = "",
         marker: str = "",
         gate_reason: str = "",
         attempts: int = 1,
     ) -> None:
-        """Зафиксировать ход: промпты, ответ, маркер, вердикт гейта."""
+        """Зафиксировать ход: промпты, свёрнутые рассуждения, ответ, гейт."""
         self._turns += 1
         lines = [
             f"## Ход {self._turns} — {from_agent}",
@@ -92,6 +109,12 @@ class SessionLog:
             content = message.get("content", "")
             fence = _fence(content)
             lines += [f"### Промпт [{role}]", fence, content, fence, ""]
+        if reasoning.strip():
+            lines += [
+                "### Рассуждения модели (свёрнуто)",
+                _short_reasoning(reasoning),
+                "",
+            ]
         fence = _fence(response)
         lines += ["### Ответ модели", fence, response, fence, ""]
         self._append("\n".join(lines))
