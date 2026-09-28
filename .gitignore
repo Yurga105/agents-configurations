@@ -1,0 +1,21 @@
+# Секреты (никогда не коммитим)
+.env
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Протоколы сессий фабрики
+logs/
+
+# Целевой Flutter-проект (генерируется фабрикой, Этап 5)
+workspace/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

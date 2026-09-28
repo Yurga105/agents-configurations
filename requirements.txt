@@ -1,0 +1,8 @@
+# AaaT Orchestrator - зависимости (Этап 1, ROADMAP.md)
+# Среда исполнения
+httpx>=0.27,<1.0
+pydantic>=2.7,<3.0
+python-dotenv>=1.0,<2.0
+
+# Тестирование
+pytest>=8.0,<9.0
