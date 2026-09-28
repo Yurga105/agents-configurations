@@ -272,9 +272,10 @@ class TestMechanicalGates:
             "orchestrator.workspace.subprocess.run",
             lambda cmd, **kw: make_proc(0, stdout="No issues found!"),
         )
-        result = MechanicalGates(Workspace(tmp_path)).check(
-            AgentName.CODER, AgentStatus.IN_PROGRESS
-        )
+        ws = Workspace(tmp_path)
+        ws.ensure()
+        (ws.root / "pubspec.yaml").write_text("name: demo", encoding="utf-8")
+        result = MechanicalGates(ws).check(AgentName.CODER, AgentStatus.IN_PROGRESS)
         assert result is not None
         assert result.ok
 

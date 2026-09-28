@@ -33,6 +33,7 @@ import sys
 from dataclasses import dataclass, field
 
 from .config import ConfigError, REPO_ROOT, load_config
+from .materializer import Materializer
 from .models import AgentStatus
 from .pipeline import KIND_HANDOFF, KIND_TERMINAL, Pipeline, StepOutcome
 from .session_log import SessionLog
@@ -269,9 +270,9 @@ def main(argv: list[str] | None = None) -> int:
     mode = args.mode or config.pipeline_mode
     state_manager = StateManager(STATE_FILE)
     try:
-        state_manager.load()
+        state = state_manager.load()
     except Exception:
-        state_manager.load_or_recover()
+        state = state_manager.load_or_recover()
 
     task = args.task
     if not task:
@@ -297,11 +298,19 @@ def main(argv: list[str] | None = None) -> int:
         flutter_env = workspace.check_flutter_env()
         session_log.log_event("flutter_env", flutter_env.describe())
         print(f"Flutter SDK: {flutter_env.describe()}")
+    # Завершение Этапа 5: материализация кода агентов в workspace
+    # (bootstrap flutter create + запись файлов до механических гейтов).
+    materializer = (
+        Materializer(workspace, project_name=state.project_name)
+        if workspace is not None
+        else None
+    )
     pipeline = Pipeline(
         ZaiClient(config),
         state_manager,
         session_log=session_log,
         workspace=workspace,
+        materializer=materializer,
     )
     ui = ConsoleUI()
 

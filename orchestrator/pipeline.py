@@ -15,6 +15,11 @@
   агенту; при error_loop_count >= 3 — жёсткий стоп со статусом BLOCKED;
 - успешный ход сбрасывает error_loop_count в 0.
 
+Материализация (завершение Этапа 5, при подключённом workspace): файлы из
+ответов Кодера/Тестера (### <путь> + блок кода) записываются в workspace ДО
+механического гейта; первый ответ Кодера в пустом workspace предваряется
+flutter create (bootstrap каркаса).
+
 Механические гейты (Этап 5, при подключённом workspace):
 - ответ Кодера проверяется flutter analyze: провал возвращает задачу
   Кодеру с логом ошибок (как факт в следующем промпте);
@@ -45,6 +50,7 @@ from .agent_registry import TERMINAL_STATUSES, build_format_directive, get_spec
 from .context_manager import ContextManager
 from .gatekeeper import Gatekeeper, GateResult
 from .markers import Marker, MarkerError, parse_marker
+from .materializer import Materializer
 from .models import AgentName, AgentStatus, HistoryEvent
 from .persona_loader import Persona, load_persona
 from .session_log import SessionLog
@@ -129,6 +135,7 @@ class Pipeline:
         max_turns: int = 12,
         session_log: SessionLog | None = None,
         workspace: Workspace | None = None,
+        materializer: Materializer | None = None,
     ) -> None:
         self._client = client
         self._states = state_manager
@@ -138,8 +145,11 @@ class Pipeline:
         self._max_turns = max_turns
         self._session_log = session_log
         self._mech = MechanicalGates(workspace) if workspace is not None else None
+        self._materializer = materializer
         #: Одноразовый факт механического гейта для следующего промпта.
         self._feedback = ""
+        #: Одноразовый факт материализации кода для следующего промпта.
+        self._mat_feedback = ""
 
     async def run_turn(self, task: str) -> TurnResult:
         """Один ход: опрос активного агента, парсинг маркера, гейт."""
@@ -152,10 +162,13 @@ class Pipeline:
         user_message = self._ctx.build_user_message(
             task, self._ctx.compress_history(state.history)
         )
-        if self._feedback:
-            # Факт механического гейта предыдущего хода (Этап 5).
-            user_message = f"{user_message}\n\n{self._feedback}"
+        facts = [fact for fact in (self._feedback, self._mat_feedback) if fact]
+        if facts:
+            # Факты предыдущего хода: механический гейт (Этап 5),
+            # материализация кода (завершение Этапа 5).
+            user_message = f"{user_message}\n\n" + "\n\n".join(facts)
             self._feedback = ""
+            self._mat_feedback = ""
 
         marker: Marker | None = None
         response = ""
@@ -251,6 +264,14 @@ class Pipeline:
             )
 
         marker = turn.marker
+        # Завершение Этапа 5: материализация кода Кодера/Тестера в workspace —
+        # до механического гейта, чтобы analyze/test проверяли реальный код.
+        if self._materializer is not None:
+            mat = self._materializer.apply(turn.from_agent, turn.response)
+            if mat.written or mat.rejected or mat.bootstrapped:
+                if self._session_log is not None:
+                    self._session_log.log_event("materialize", mat.describe())
+                self._mat_feedback = f"ФАКТ (материализация): {mat.describe()}."
         if self._mech is not None:
             # Механический гейт (Этап 5): flutter analyze для Кодера,
             # flutter test для вердикта VERIFIED Тестера. Результат —

@@ -277,6 +277,16 @@ class MechanicalGates:
         args = self.command_for(agent, status)
         if args is None:
             return None
+        if not getattr(self._workspace, "is_flutter_project", True):
+            # Закрывает «вакуумный» rc=0 на каталоге без Dart-файлов:
+            # гейт без Flutter-проекта — гарантированно красный (getattr —
+            # duck-typing двойникам с программируемым run доверяем).
+            message = (
+                "workspace не содержит Flutter-проект (pubspec.yaml не найден): "
+                "передайте полный каркас проекта, начиная с pubspec.yaml"
+            )
+            logger.warning("Механический гейт не может исполниться: %s", message)
+            return CommandResult(command=" ".join(args), returncode=1, stderr=message)
         result = self._workspace.run(args)
         verdict = "OK" if result.ok else f"код {result.returncode}"
         logger.info(
