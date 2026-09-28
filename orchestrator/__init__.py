@@ -13,7 +13,10 @@
     persona_loader.py     - personas/*.md как системные промпты   (Этап 3)
     context_manager.py    - сжатие истории под лимит контекста    (Этап 3)
     gatekeeper.py         - гейты: handoff, секции, циклы ошибок  (Этап 3)
-    pipeline.py           - цикл конвейера субагентов            (Этап 3)
+    pipeline.py           - цикл конвейера субагентов             (Этап 3/4)
+    session_log.py        - markdown-протоколы сессий в logs/     (Этап 4)
+    cli.py                - канал связи Фасилитатор <-> Product   (Этап 4)
+                           Owner: режимы AUTO/STEP, WAITING_USER
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

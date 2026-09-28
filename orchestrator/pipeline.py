@@ -1,4 +1,4 @@
-"""Конвейер субагентов (Этап 3, ROADMAP.md).
+"""Конвейер субагентов (Этапы 3-4, ROADMAP.md).
 
 Исполняемая цепочка Фасилитатор -> Планировщик -> Кодер -> Тестер ->
 Фасилитатор. Один ход (turn) конвейера:
@@ -13,6 +13,14 @@
 - гейт не пройден: error_loop_count += 1, задача возвращается тому же
   агенту; при error_loop_count >= 3 — жёсткий стоп со статусом BLOCKED;
 - успешный ход сбрасывает error_loop_count в 0.
+
+Два уровня запуска (Этап 4):
+- step() — один шаг с исходом StepOutcome: внешний цикл (CLI, режимы
+  AUTO/STEP) сам решает, когда продолжать и когда останавливаться;
+- run() — автопрогон до терминального статуса, BLOCKED или лимита ходов.
+
+При подключённом SessionLog каждый ход трассируется в markdown-протокол
+сессии: полные промпты и ответы моделей.
 
 Клиент внедряется как зависимость (duck typing: async chat(...) ->
 объект с .content/.total_tokens), что делает возможным сухой прогон
@@ -31,6 +39,7 @@ from .gatekeeper import Gatekeeper, GateResult
 from .markers import Marker, MarkerError, parse_marker
 from .models import AgentName, AgentStatus, HistoryEvent
 from .persona_loader import Persona, load_persona
+from .session_log import SessionLog
 from .state_manager import StateManager
 
 logger = logging.getLogger("orchestrator.pipeline")
@@ -45,6 +54,13 @@ FORMAT_REMINDER = (
     "[TRANSFER_TO: Agent_Xxx][STATUS: Yyy] без текста перед ним."
 )
 
+#: Исходы шага конвейера (StepOutcome.kind) для внешнего цикла.
+KIND_HANDOFF = "handoff"
+KIND_GATE_RETURNED = "gate_returned"
+KIND_MARKER_FAILED = "marker_failed"
+KIND_BLOCKED = "blocked"
+KIND_TERMINAL = "terminal"
+
 
 @dataclass
 class TurnResult:
@@ -55,6 +71,8 @@ class TurnResult:
     attempts: int
     marker: Marker | None = None
     gate: GateResult | None = None
+    messages: list[dict] = field(default_factory=list)
+    total_tokens: int = 0
 
 
 @dataclass
@@ -72,6 +90,22 @@ class PipelineReport:
         return len(self.turns)
 
 
+@dataclass
+class StepOutcome:
+    """Исход одного шага конвейера для внешнего цикла (CLI, Этап 4)."""
+
+    kind: str
+    turn: TurnResult
+    final_status: AgentStatus | None = None
+    stopped_reason: str = ""
+    error_loops: int = 0
+
+    @property
+    def is_terminal_stop(self) -> bool:
+        """Шрос останавливает внешний цикл (BLOCKED или терминал)."""
+        return self.kind in (KIND_MARKER_FAILED, KIND_BLOCKED, KIND_TERMINAL)
+
+
 class Pipeline:
     """Цикл запуска субагентов с гейт-проверками и ведением состояния."""
 
@@ -83,6 +117,7 @@ class Pipeline:
         context: ContextManager | None = None,
         format_retries: int = DEFAULT_FORMAT_RETRIES,
         max_turns: int = 12,
+        session_log: SessionLog | None = None,
     ) -> None:
         self._client = client
         self._states = state_manager
@@ -90,6 +125,7 @@ class Pipeline:
         self._ctx = context or ContextManager()
         self._format_retries = format_retries
         self._max_turns = max_turns
+        self._session_log = session_log
 
     async def run_turn(self, task: str) -> TurnResult:
         """Один ход: опрос активного агента, парсинг маркера, гейт."""
@@ -106,20 +142,24 @@ class Pipeline:
         marker: Marker | None = None
         response = ""
         attempts = 0
+        total_tokens = 0
         max_attempts = 1 + self._format_retries
         reminder = ""
+        last_messages: list[dict] = []
         while attempts < max_attempts:
             attempts += 1
+            last_messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message + reminder},
+            ]
             result = await self._client.chat(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message + reminder},
-                ],
+                messages=last_messages,
                 max_tokens=spec.max_tokens,
                 thinking="enabled",
                 reasoning_effort=spec.reasoning_effort,
             )
             response = result.content
+            total_tokens = result.total_tokens
             try:
                 marker = parse_marker(response)
                 break
@@ -134,18 +174,84 @@ class Pipeline:
                 reminder = FORMAT_REMINDER
 
         turn = TurnResult(
-            from_agent=agent, response=response, attempts=attempts, marker=marker
+            from_agent=agent,
+            response=response,
+            attempts=attempts,
+            marker=marker,
+            messages=last_messages,
+            total_tokens=total_tokens,
         )
-        if marker is None:
-            self._record(
-                agent,
-                "marker_format_failed",
-                f"Маркер не выдан за {attempts} попытки; конвейер BLOCKED.",
-            )
-            return turn
-
-        turn.gate = self._gates.check_turn(agent, marker, response)
+        if marker is not None:
+            turn.gate = self._gates.check_turn(agent, marker, response)
         return turn
+
+    async def step(self, task: str) -> StepOutcome:
+        """Один шаг конвейера: ход, гейт, обновление состояния.
+
+        Возвращает исход StepOutcome для внешнего цикла (CLI, автопрогон):
+        HANDOFF — передача состоялась; GATE_RETURNED — задача возвращена
+        тому же агенту; MARKER_FAILED/BLOCKED/TERMINAL — цикл остановлен.
+        """
+        turn = await self.run_turn(task)
+        self._log_turn(turn)
+
+        if turn.marker is None:
+            loops = self._states.increment_error_loop()
+            self._record(
+                turn.from_agent,
+                "marker_format_failed",
+                f"Маркер не выдан за {turn.attempts} попытки; конвейер BLOCKED.",
+            )
+            return StepOutcome(
+                kind=KIND_MARKER_FAILED,
+                turn=turn,
+                final_status=AgentStatus.BLOCKED,
+                stopped_reason="BLOCKED: модель не выдала валидный маркер",
+                error_loops=loops,
+            )
+
+        assert turn.gate is not None
+        if not turn.gate.passed:
+            loops = self._states.increment_error_loop()
+            self._record(
+                turn.from_agent,
+                "gate_returned",
+                f"Гейт не пройден: {turn.gate.reason}",
+            )
+            if self._gates.should_block(loops):
+                reason = f"BLOCKED: error_loop_count={loops} (предел циклов)"
+                self._record(turn.from_agent, "pipeline_blocked", reason)
+                return StepOutcome(
+                    kind=KIND_BLOCKED,
+                    turn=turn,
+                    final_status=AgentStatus.BLOCKED,
+                    stopped_reason=reason,
+                    error_loops=loops,
+                )
+            return StepOutcome(
+                kind=KIND_GATE_RETURNED, turn=turn, error_loops=loops
+            )
+
+        marker = turn.marker
+        self._states.reset_error_loop()
+        self._record(
+            turn.from_agent,
+            "handoff",
+            f"{turn.from_agent.value} -> {marker.transfer_to.value} "
+            f"[{marker.status.value}]",
+        )
+        state = self._states.load()
+        state.active_agent = marker.transfer_to
+        self._states.save(state)
+
+        if marker.status in TERMINAL_STATUSES:
+            return StepOutcome(
+                kind=KIND_TERMINAL,
+                turn=turn,
+                final_status=marker.status,
+                stopped_reason=f"терминальный статус {marker.status.value}",
+            )
+        return StepOutcome(kind=KIND_HANDOFF, turn=turn)
 
     async def run(self, task: str) -> PipelineReport:
         """Прогнать конвейер до терминального статуса, BLOCKED или лимита."""
@@ -154,53 +260,35 @@ class Pipeline:
             stopped_reason="остановлен: исчерпан лимит ходов",
         )
         for _ in range(self._max_turns):
-            turn = await self.run_turn(task)
-            report.turns.append(turn)
+            outcome = await self.step(task)
+            report.turns.append(outcome.turn)
+            report.total_tokens += outcome.turn.total_tokens
 
-            if turn.marker is None:
-                report.final_status = AgentStatus.BLOCKED
-                report.stopped_reason = "BLOCKED: модель не выдала валидный маркер"
-                report.blocked = True
-                self._states.increment_error_loop()
-                return report
-
-            assert turn.gate is not None
-            if not turn.gate.passed:
-                loops = self._states.increment_error_loop()
-                self._record(
-                    turn.from_agent,
-                    "gate_returned",
-                    f"Гейт не пройден: {turn.gate.reason}",
-                )
-                if self._gates.should_block(loops):
-                    report.final_status = AgentStatus.BLOCKED
-                    report.stopped_reason = (
-                        f"BLOCKED: error_loop_count={loops} (предел циклов)"
-                    )
-                    report.blocked = True
-                    self._record(
-                        turn.from_agent, "pipeline_blocked", report.stopped_reason
-                    )
-                    return report
-                continue
-
-            marker = turn.marker
-            self._states.reset_error_loop()
-            self._record(
-                turn.from_agent,
-                "handoff",
-                f"{turn.from_agent.value} -> {marker.transfer_to.value} "
-                f"[{marker.status.value}]",
-            )
-            state = self._states.load()
-            state.active_agent = marker.transfer_to
-            self._states.save(state)
-
-            if marker.status in TERMINAL_STATUSES:
-                report.final_status = marker.status
-                report.stopped_reason = f"терминальный статус {marker.status.value}"
+            if outcome.is_terminal_stop:
+                report.final_status = outcome.final_status or AgentStatus.BLOCKED
+                report.stopped_reason = outcome.stopped_reason
+                report.blocked = outcome.kind in (KIND_MARKER_FAILED, KIND_BLOCKED)
                 return report
         return report
+
+    def record_event(self, event: str, details: str) -> None:
+        """Зафиксировать внешнее событие (например, ответ Product Owner)."""
+        self._record(AgentName.FACILITATOR, event, details)
+
+    def _log_turn(self, turn: TurnResult) -> None:
+        """Дописать ход в протокол сессии (если он подключён)."""
+        if self._session_log is None:
+            return
+        self._session_log.log_turn(
+            from_agent=turn.from_agent.value,
+            messages=turn.messages,
+            response=turn.response,
+            marker=turn.marker.raw if turn.marker is not None else "",
+            gate_reason=(
+                turn.gate.reason if turn.gate is not None else "маркер не распознан"
+            ),
+            attempts=turn.attempts,
+        )
 
     def _record(self, agent: AgentName, event: str, details: str) -> None:
         """Атомарно дописать событие в history с указанием агента."""
