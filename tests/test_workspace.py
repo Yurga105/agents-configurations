@@ -121,6 +121,77 @@ class TestWorkspaceRun:
         assert "таймаут" in result.stderr
 
 
+class TestFlutterPathOverride:
+    """FLUTTER_PATH из конфига приоритетнее поиска в PATH (Этап 5)."""
+
+    @staticmethod
+    def _make_bin(tmp_path):
+        bin_dir = tmp_path / "sdk" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "flutter.bat").write_text("@echo off", encoding="ascii")
+        return bin_dir
+
+    def test_bin_dir_resolves_to_flutter_bat(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("orchestrator.workspace.shutil.which", lambda name: None)
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return make_proc(0, stdout="Flutter 3.47.5")
+
+        monkeypatch.setattr("orchestrator.workspace.subprocess.run", fake_run)
+        bin_dir = self._make_bin(tmp_path)
+        ws = Workspace(tmp_path / "ws", flutter_executable=bin_dir)
+        result = ws.run(["flutter", "--version"])
+        assert result.ok
+        assert captured["cmd"][0] == str(bin_dir / "flutter.bat")
+
+    def test_direct_file_path(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("orchestrator.workspace.shutil.which", lambda name: None)
+        captured = {}
+        monkeypatch.setattr(
+            "orchestrator.workspace.subprocess.run",
+            lambda cmd, **kw: (captured.__setitem__("cmd", cmd), make_proc(0))[1],
+        )
+        flutter_bat = self._make_bin(tmp_path) / "flutter.bat"
+        ws = Workspace(tmp_path / "ws", flutter_executable=flutter_bat)
+        assert ws.run(["flutter", "analyze"]).ok
+        assert captured["cmd"][0] == str(flutter_bat)
+
+    def test_broken_path_falls_back_to_which(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "orchestrator.workspace.shutil.which", lambda name: "C:/PATH/flutter.bat"
+        )
+        monkeypatch.setattr(
+            "orchestrator.workspace.subprocess.run",
+            lambda cmd, **kw: make_proc(0, stdout="No issues found!"),
+        )
+        ws = Workspace(tmp_path / "ws", flutter_executable=tmp_path / "ghost" / "bin")
+        result = ws.run(["flutter", "analyze"])
+        assert result.ok
+        assert "C:/PATH/flutter.bat" in result.command
+
+    def test_env_check_uses_override(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("orchestrator.workspace.shutil.which", lambda name: None)
+        monkeypatch.setattr(
+            "orchestrator.workspace.subprocess.run",
+            lambda cmd, **kw: make_proc(
+                0,
+                stdout=(
+                    "Flutter 3.47.5 • channel stable • "
+                    "https://github.com/flutter/flutter.git\n"
+                    "Tools • Dart 3.13.4 • DevTools 2.60.0"
+                ),
+            ),
+        )
+        bin_dir = self._make_bin(tmp_path)
+        env = Workspace(tmp_path, flutter_executable=bin_dir).check_flutter_env()
+        assert env.available
+        assert env.flutter_version == "3.47.5"
+        assert env.dart_version == "3.13.4"
+        assert env.channel == "stable"
+
+
 class TestFlutterEnv:
     def test_unavailable_without_flutter(self, tmp_path, monkeypatch):
         monkeypatch.setattr("orchestrator.workspace.shutil.which", lambda name: None)

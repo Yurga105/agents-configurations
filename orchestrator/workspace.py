@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -77,7 +78,8 @@ class FlutterEnv:
     def describe(self) -> str:
         if not self.available:
             return (
-                "Flutter SDK не найден в PATH — механические гейты "
+                "Flutter SDK не найден (задайте FLUTTER_PATH в .env "
+                "или добавьте flutter в PATH) — механические гейты "
                 "(flutter analyze / flutter test) будут возвращать ошибку."
             )
         parts = [f"Flutter {self.flutter_version or '?'}"]
@@ -103,8 +105,31 @@ def tail(text: str, limit: int = FEEDBACK_LOG_LIMIT) -> str:
 class Workspace:
     """Изолированная папка целевого Flutter-проекта и команды в ней."""
 
-    def __init__(self, root: Path | str) -> None:
+    def __init__(
+        self, root: Path | str, flutter_executable: Path | str | None = None
+    ) -> None:
         self._root = Path(root)
+        #: Явный путь к flutter из конфига (FLUTTER_PATH), если задан.
+        self._flutter = self._normalize_flutter(flutter_executable)
+
+    @staticmethod
+    def _normalize_flutter(value: Path | str | None) -> Path | None:
+        """FLUTTER_PATH — папка bin или сам исполняемый файл flutter(.bat)."""
+        if not value:
+            return None
+        path = Path(value)
+        if path.is_dir():
+            path = path / ("flutter.bat" if os.name == "nt" else "flutter")
+        if path.exists():
+            return path
+        logger.warning("FLUTTER_PATH '%s' не существует; ищем flutter в PATH", value)
+        return None
+
+    def _resolve_flutter(self) -> str | None:
+        """Исполняемый файл flutter: конфиг приоритетнее PATH."""
+        if self._flutter is not None:
+            return str(self._flutter)
+        return shutil.which("flutter")
 
     @property
     def root(self) -> Path:
@@ -134,9 +159,9 @@ class Workspace:
     def check_flutter_env(self, timeout: int = 60) -> FlutterEnv:
         """flutter --version: доступность и версии SDK."""
         stamp = datetime.now().isoformat(timespec="seconds")
-        executable = shutil.which("flutter")
+        executable = self._resolve_flutter()
         if executable is None:
-            logger.warning("Flutter SDK не найден в PATH")
+            logger.warning("Flutter SDK не найден (FLUTTER_PATH и PATH пусты)")
             return FlutterEnv(available=False, checked_at=stamp)
 
         result = self._run_raw([executable, "--version"], timeout=timeout)
@@ -175,9 +200,14 @@ class Workspace:
         if not args:
             return CommandResult(command="", returncode=2, stderr="пустая команда")
         self.ensure()
-        executable = shutil.which(args[0])
+        executable = (
+            self._resolve_flutter() if args[0] == "flutter" else shutil.which(args[0])
+        )
         if executable is None:
-            message = f"'{args[0]}' не найден в PATH — команда не может быть исполнена"
+            message = (
+                f"'{args[0]}' не найден (PATH/FLUTTER_PATH) — "
+                "команда не может быть исполнена"
+            )
             logger.warning(message)
             return CommandResult(
                 command=" ".join(args), returncode=127, stderr=message

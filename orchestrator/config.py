@@ -36,6 +36,9 @@ class Config:
             os.getenv("WORKSPACE_PATH", str(REPO_ROOT / "workspace"))
         )
         self.pipeline_mode: str = os.getenv("PIPELINE_MODE", "AUTO").strip().upper()
+        # Путь к Flutter SDK (Этап 5): папка bin или сам flutter(.bat).
+        # Приоритетнее PATH; пусто — искать flutter в PATH.
+        self.flutter_path: str = os.getenv("FLUTTER_PATH", "").strip()
         self.log_dir: Path = Path(os.getenv("LOG_DIR", str(REPO_ROOT / "logs")))
         self.request_timeout_seconds: float = float(
             os.getenv("REQUEST_TIMEOUT_SECONDS", "120")

@@ -290,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
     # Этап 5: рабочее окружение Flutter и механические гейты.
     workspace = None
     if not args.no_mechanical:
-        workspace = Workspace(config.workspace_path)
+        workspace = Workspace(
+            config.workspace_path, flutter_executable=config.flutter_path or None
+        )
         workspace.ensure()
         flutter_env = workspace.check_flutter_env()
         session_log.log_event("flutter_env", flutter_env.describe())
