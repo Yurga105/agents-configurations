@@ -9,6 +9,11 @@
     models.py        - pydantic-схемы: ProjectState, реестры  (Этап 2)
     markers.py       - строгий парсер [TRANSFER_TO][STATUS]   (Этап 2)
     state_manager.py - атомарные чтение/запись состояния      (Этап 2)
+    agent_registry.py     - реестр: агент <-> persona <-> стадия   (Этап 3)
+    persona_loader.py     - personas/*.md как системные промпты   (Этап 3)
+    context_manager.py    - сжатие истории под лимит контекста    (Этап 3)
+    gatekeeper.py         - гейты: handoff, секции, циклы ошибок  (Этап 3)
+    pipeline.py           - цикл конвейера субагентов            (Этап 3)
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

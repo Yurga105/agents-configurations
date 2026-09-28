@@ -14,6 +14,11 @@
       "timestamp": "2026-09-28T11:59:55",
       "event": "roadmap_stage_2_complete",
       "details": "Ядро оркестратора готово: models.py (ProjectState, реестры Stage/AgentName/AgentStatus), markers.py (строгий парсер [TRANSFER_TO][STATUS]), state_manager.py (атомарная запись, history, error_loop_count, recovery). 39/39 unit-тестов pytest зелёные. DoD Этапа 2 выполнен. Следующий этап ROADMAP: 3 (Конвейер субагентов)."
+    },
+    {
+      "timestamp": "2026-09-28T12:21:33",
+      "event": "roadmap_stage_3_complete",
+      "details": "Конвейер субагентов готов: agent_registry (агент-persona-стадия, reasoning per роли), persona_loader (сверка Системного имени), context_manager (сжатие истории), gatekeeper (handoff/секции/автостоп при 3 циклах), pipeline (цикл ходов, ретраи формата маркера, BLOCKED). Dry-run с заглушкой API: полный цикл из 6 ходов до VERIFIED. 85/85 unit-тестов зелёные. DoD Этапа 3 выполнен. Следующий этап ROADMAP: 4 (Канал связи с Product Owner)."
     }
   ]
 }
